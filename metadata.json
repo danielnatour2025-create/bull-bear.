@@ -1,0 +1,6 @@
+{
+  "name": "bull&bear — Trading Terminal & Pattern Playbook",
+  "description": "Multi-asset trading chart workspace with live candles, deep chart history for every symbol and timeframe, technical indicators, drawing tools, and a 32-pattern visual playbook.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
