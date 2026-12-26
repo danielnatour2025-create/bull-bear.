@@ -114,9 +114,9 @@ const YAHOO_CONFIG: Record<string, { interval: string; maxWindowSec: number; def
   '6H': { interval: '60m', maxWindowSec: 700 * 86400, defaultRange: '730d' },
   '8H': { interval: '60m', maxWindowSec: 700 * 86400, defaultRange: '730d' },
   '12H': { interval: '60m', maxWindowSec: 700 * 86400, defaultRange: '730d' },
-  '1D': { interval: '1d', maxWindowSec: 20 * 365 * 86400, defaultRange: '10y' },
-  '3D': { interval: '1d', maxWindowSec: 20 * 365 * 86400, defaultRange: '10y' },
-  '1W': { interval: '1wk', maxWindowSec: 30 * 365 * 86400, defaultRange: 'max' },
+  '1D': { interval: '1d', maxWindowSec: 30 * 365 * 86400, defaultRange: '20y' },
+  '3D': { interval: '1d', maxWindowSec: 30 * 365 * 86400, defaultRange: '20y' },
+  '1W': { interval: '1wk', maxWindowSec: 30 * 365 * 86400, defaultRange: '20y' },
   '1M': { interval: '1mo', maxWindowSec: 40 * 365 * 86400, defaultRange: 'max' },
   '3M': { interval: '1mo', maxWindowSec: 40 * 365 * 86400, defaultRange: 'max' },
   '6M': { interval: '1mo', maxWindowSec: 40 * 365 * 86400, defaultRange: 'max' },
@@ -409,10 +409,10 @@ async function fetchBinanceHistory(
     2592000;
 
   const mult = Math.max(1, Math.round(tfSec / rawSec));
-  const rawNeeded = Math.min(3000, limit * mult);
+  const rawNeeded = Math.min(6000, limit * mult);
   const collected: Candle[] = [];
   let endTimeMs = beforeSec ? beforeSec * 1000 - 1 : undefined;
-  const maxPages = Math.min(4, Math.ceil(rawNeeded / 1000));
+  const maxPages = Math.min(6, Math.ceil(rawNeeded / 1000));
 
   for (let page = 0; page < maxPages; page++) {
     const reqLimit = Math.min(1000, Math.max(100, rawNeeded - collected.length));
@@ -514,8 +514,23 @@ async function fetchYahooHistory(
     )}?interval=${cfg.interval}&range=${cfg.defaultRange}&includePrePost=false`;
   }
 
-  const json = await fetchJsonWithTimeout(url, 8000);
-  const result = json?.chart?.result?.[0];
+  let json = await fetchJsonWithTimeout(url, 8000);
+  let result = json?.chart?.result?.[0];
+  if (!beforeSec && (!result || !Array.isArray(result.timestamp) || result.timestamp.length < 10) && cfg.defaultRange !== 'max') {
+    try {
+      const maxUrl = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+        yahooTicker,
+      )}?interval=${cfg.interval}&range=max&includePrePost=false`;
+      const maxJson = await fetchJsonWithTimeout(maxUrl, 8000);
+      const maxRes = maxJson?.chart?.result?.[0];
+      if (Array.isArray(maxRes?.timestamp) && maxRes.timestamp.length > (result?.timestamp?.length ?? 0)) {
+        json = maxJson;
+        result = maxRes;
+      }
+    } catch {
+      // keep initial result
+    }
+  }
   if (!result || !Array.isArray(result.timestamp)) return [];
   const ts: number[] = result.timestamp;
   const quote = result.indicators?.quote?.[0] || {};
@@ -547,7 +562,155 @@ async function fetchYahooHistory(
     ? aggregateCandles(deduped, tfSec)
     : deduped;
   const filtered = beforeSec ? agg.filter((c) => c.time < beforeSec) : agg;
-  return filtered.slice(-limit);
+  const sliced = filtered.slice(-limit);
+
+  // Sync latest bar close/high/low to Yahoo's live regularMarketPrice so intraday & daily bars never lag behind quotes
+  const livePrice = Number(result?.meta?.regularMarketPrice);
+  if (!beforeSec && sliced.length > 0 && Number.isFinite(livePrice) && livePrice > 0) {
+    const last = sliced[sliced.length - 1];
+    sliced[sliced.length - 1] = {
+      ...last,
+      close: livePrice,
+      high: Math.max(last.high, livePrice),
+      low: Math.min(last.low, livePrice),
+    };
+  }
+  return sliced;
+}
+
+type LiveQuote = {
+  symbol: string;
+  price: number;
+  open: number;
+  high: number;
+  low: number;
+  volume: number;
+  changePct: number;
+  spark: number[];
+};
+
+const POPULAR_QUOTE_SYMBOLS = [
+  'BTC/USD', 'ETH/USD', 'SOL/USD', 'BNB/USD', 'XRP/USD', 'DOGE/USD', 'ADA/USD', 'AVAX/USD',
+  'LINK/USD', 'LTC/USD', 'DOT/USD', 'SHIB/USD', 'PEPE/USD', 'TON/USD', 'SUI/USD', 'NEAR/USD',
+  'EUR/USD', 'GBP/USD', 'USD/JPY', 'AUD/USD', 'USD/CAD', 'USD/CHF', 'NZD/USD', 'EUR/GBP',
+  'EUR/JPY', 'GBP/JPY', 'EUR/CHF', 'USD/MXN', 'USD/TRY', 'USD/INR',
+  'XAU/USD', 'XAG/USD', 'XPT/USD', 'XPD/USD', 'HG/USD', 'WTI', 'BRENT', 'NATGAS', 'CORN',
+  'SPX', 'US100', 'US30', 'US2000', 'DXY', 'VIX', 'GER40', 'UK100', 'JP225', 'HK50',
+  'NVDA', 'AAPL', 'MSFT', 'TSLA', 'AMZN', 'GOOGL', 'META', 'NFLX', 'AMD', 'PLTR',
+  'INTC', 'AVGO', 'COIN', 'MSTR', 'JPM', 'SPY', 'QQQ', 'GLD', 'SLV', 'TLT', 'IBIT',
+  'US10Y', 'US30Y', 'US02Y',
+];
+
+const COINBASE_SKIP = new Set(['TON']);
+
+async function fetchLiveQuote(symbol: string): Promise<LiveQuote | null> {
+  const key = `quote:${symbol.toUpperCase()}`;
+  const cached = getCache<LiveQuote>(key);
+  if (cached) return cached;
+
+  const cryptoBase = isCryptoPair(symbol);
+  if (cryptoBase) {
+    // Prefer Coinbase exact USD spot first (skipping mismatched tickers like TON)
+    if (!COINBASE_SKIP.has(cryptoBase)) try {
+      const cb = await fetchJsonWithTimeout(
+        `https://api.exchange.coinbase.com/products/${encodeURIComponent(cryptoBase)}-USD/ticker`,
+        4000,
+      );
+      const price = Number(cb?.price);
+      if (Number.isFinite(price) && price > 0) {
+        let open = price;
+        let changePct = 0;
+        let spark = [price];
+        try {
+          const stats = await fetchJsonWithTimeout(
+            `https://api.exchange.coinbase.com/products/${encodeURIComponent(cryptoBase)}-USD/stats`,
+            3500,
+          );
+          const sOpen = Number(stats?.open);
+          if (Number.isFinite(sOpen) && sOpen > 0) {
+            open = sOpen;
+            changePct = ((price - open) / open) * 100;
+            spark = [open, price];
+          }
+        } catch {
+          // ignore stats failure
+        }
+        const quote: LiveQuote = {
+          symbol,
+          price,
+          open,
+          high: Math.max(price, open),
+          low: Math.min(price, open),
+          volume: Number(cb?.volume) || 0,
+          changePct,
+          spark,
+        };
+        setCache(key, quote, 10 * 1000);
+        return quote;
+      }
+    } catch {
+      // fall through to Binance
+    }
+
+    // Binance fallback for crypto pairs not listed on Coinbase (e.g. BNB/USD, TON/USD)
+    try {
+      const bn = await fetchJsonWithTimeout(
+        `https://api.binance.com/api/v3/ticker/24hr?symbol=${encodeURIComponent(cryptoBase)}USDT`,
+        4000,
+      );
+      const price = Number(bn?.lastPrice);
+      const open = Number(bn?.openPrice) || price;
+      if (Number.isFinite(price) && price > 0) {
+        const quote: LiveQuote = {
+          symbol,
+          price,
+          open,
+          high: Number(bn?.highPrice) || Math.max(price, open),
+          low: Number(bn?.lowPrice) || Math.min(price, open),
+          volume: Number(bn?.volume) || 0,
+          changePct: Number(bn?.priceChangePercent) || (open > 0 ? ((price - open) / open) * 100 : 0),
+          spark: [open, price],
+        };
+        setCache(key, quote, 10 * 1000);
+        return quote;
+      }
+    } catch {
+      // fall through to Yahoo
+    }
+  }
+
+  // Yahoo Finance live quote for Forex, Indices, Commodities, Equities, ETFs, Bonds & fallback crypto
+  try {
+    const ticker = toYahooTicker(symbol);
+    const json = await fetchJsonWithTimeout(
+      `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=5d&includePrePost=false`,
+      4500,
+    );
+    const res = json?.chart?.result?.[0];
+    const meta = res?.meta;
+    const price = Number(meta?.regularMarketPrice);
+    if (Number.isFinite(price) && price > 0) {
+      const closesRaw: Array<number | null> = res?.indicators?.quote?.[0]?.close || [];
+      const spark = closesRaw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+      const prevClose = Number(meta?.chartPreviousClose ?? meta?.previousClose ?? (spark.length >= 2 ? spark[spark.length - 2] : price));
+      const open = Number.isFinite(prevClose) && prevClose > 0 ? prevClose : price;
+      const quote: LiveQuote = {
+        symbol,
+        price,
+        open,
+        high: Number(meta?.regularMarketDayHigh) || Math.max(price, open),
+        low: Number(meta?.regularMarketDayLow) || Math.min(price, open),
+        volume: Number(meta?.regularMarketVolume) || 0,
+        changePct: open > 0 ? ((price - open) / open) * 100 : 0,
+        spark: spark.length > 0 ? spark : [open, price],
+      };
+      setCache(key, quote, 20 * 1000);
+      return quote;
+    }
+  } catch {
+    // give up cleanly
+  }
+  return null;
 }
 
 async function fetchUpstreamCandles(symbol: string, timeframe: string): Promise<{ candles: Candle[]; source: string }> {
@@ -567,8 +730,8 @@ app.get('/api/market/candles', async (req: Request, res: Response) => {
   const timeframe = String(req.query.timeframe || '1H').trim();
   const safeTf = TF_SECONDS[timeframe] ? timeframe : '1H';
   const tfSec = TF_SECONDS[safeTf];
-  const rawLimit = Number(req.query.limit || 1000);
-  const limit = Number.isFinite(rawLimit) ? Math.min(3000, Math.max(100, Math.floor(rawLimit))) : 1000;
+  const rawLimit = Number(req.query.limit || 1500);
+  const limit = Number.isFinite(rawLimit) ? Math.min(5000, Math.max(100, Math.floor(rawLimit))) : 1500;
   const rawBefore = req.query.before !== undefined ? Number(req.query.before) : undefined;
   const before = rawBefore !== undefined && Number.isFinite(rawBefore) && rawBefore > 0 ? Math.floor(rawBefore) : undefined;
   const anchorPriceParam = req.query.anchorPrice !== undefined ? Number(req.query.anchorPrice) : undefined;
@@ -601,6 +764,23 @@ app.get('/api/market/candles', async (req: Request, res: Response) => {
             }
           } catch {
             // continue to fallback
+          }
+        }
+        // Sync latest USD crypto candle to exact USD spot price (avoids USDT/USD spread),
+        // guarded against mismatched tickers across exchanges (e.g. TON).
+        if (!before && realCandles.length > 0) {
+          const liveQ = await fetchLiveQuote(symbol);
+          if (liveQ && liveQ.price > 0) {
+            const last = realCandles[realCandles.length - 1];
+            const driftPct = Math.abs(liveQ.price - last.close) / Math.max(last.close, 1e-8);
+            if (driftPct < 0.05) {
+              realCandles[realCandles.length - 1] = {
+                ...last,
+                close: liveQ.price,
+                high: Math.max(last.high, liveQ.price),
+                low: Math.min(last.low, liveQ.price),
+              };
+            }
           }
         }
       }
@@ -650,22 +830,32 @@ app.get('/api/market/candles', async (req: Request, res: Response) => {
       anchorOpen = anchorPriceParam;
       source = source === 'live' ? 'extended-history' : source;
     } else {
-      // Grab latest real price anchor from upstream quotes or candles so backfill matches live market
+      // Grab latest real price anchor directly from Coinbase / Binance / Yahoo (never default to $100 if live exists)
       anchorTime = before ?? Math.floor(Date.now() / 1000 / tfSec) * tfSec + tfSec;
-      anchorOpen = anchorPriceParam && anchorPriceParam > 0 ? anchorPriceParam : 100;
-      try {
-        if (!anchorPriceParam) {
-          const q = await fetchJsonWithTimeout(
-            `${UPSTREAM_BASE}/api/market/quotes?symbols=${encodeURIComponent(symbol)}`,
-            4500,
-          );
-          const qPrice = Number(q?.quotes?.[symbol]?.price);
-          if (Number.isFinite(qPrice) && qPrice > 0) {
-            anchorOpen = qPrice;
-            source = 'live+history';
+      anchorOpen = anchorPriceParam && anchorPriceParam > 0 ? anchorPriceParam : 0;
+      if (!anchorOpen) {
+        const liveQ = await fetchLiveQuote(symbol);
+        if (liveQ && liveQ.price > 0) {
+          anchorOpen = liveQ.price;
+          source = 'live+history';
+        } else {
+          try {
+            const q = await fetchJsonWithTimeout(
+              `${UPSTREAM_BASE}/api/market/quotes?symbols=${encodeURIComponent(symbol)}`,
+              4500,
+            );
+            const qPrice = Number(q?.quotes?.[symbol]?.price);
+            if (Number.isFinite(qPrice) && qPrice > 0) {
+              anchorOpen = qPrice;
+              source = 'live+history';
+            }
+          } catch {
+            // fall through
           }
         }
-      } catch {
+      }
+      if (!anchorOpen) {
+        anchorOpen = 100;
         source = 'extended-history';
       }
     }
@@ -699,23 +889,61 @@ app.get('/api/market/candles', async (req: Request, res: Response) => {
   res.json(payload);
 });
 
-// Quotes proxy
+// Live quotes endpoint: merges upstream quotes with direct Coinbase/Binance/Yahoo quotes
+// so requested and popular watchlist symbols never fall back to stale hardcoded basePrices.
 app.get('/api/market/quotes', async (req: Request, res: Response) => {
-  const symbols = String(req.query.symbols || '').trim();
-  const key = `quotes:${symbols}`;
+  const symbolsParam = String(req.query.symbols || '').trim();
+  const requestedList = symbolsParam
+    ? symbolsParam
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 40)
+    : [];
+  const key = `quotes:${requestedList.slice().sort().join(',')}`;
   const cached = getCache<any>(key);
   if (cached) return res.json(cached);
 
+  let quotes: Record<string, LiveQuote> = {};
   try {
-    const url = symbols
-      ? `${UPSTREAM_BASE}/api/market/quotes?symbols=${encodeURIComponent(symbols)}`
+    const url = requestedList.length > 0
+      ? `${UPSTREAM_BASE}/api/market/quotes?symbols=${encodeURIComponent(requestedList.join(','))}`
       : `${UPSTREAM_BASE}/api/market/quotes`;
     const data = await fetchJsonWithTimeout(url, 6000);
-    setCache(key, data, 8000);
-    res.json(data);
-  } catch (err: any) {
-    res.status(502).json({ error: err?.message || 'Unable to load quotes', quotes: {} });
+    if (data?.quotes && typeof data.quotes === 'object') {
+      quotes = { ...data.quotes };
+    }
+  } catch {
+    // continue and fetch live quotes directly
   }
+
+  // Ensure every explicitly requested symbol AND popular watchlist symbols have a fresh live quote
+  const targetSymbols = Array.from(new Set([...requestedList, ...POPULAR_QUOTE_SYMBOLS]));
+  const missing = targetSymbols.filter((sym) => !quotes[sym] || !(Number(quotes[sym].price) > 0));
+  if (missing.length > 0) {
+    // Fetch missing explicitly requested symbols immediately; cap total parallel fills per request for speed
+    const urgentMissing = requestedList.filter((sym) => !quotes[sym] || !(Number(quotes[sym].price) > 0));
+    const extraMissing = missing.filter((sym) => !urgentMissing.includes(sym)).slice(0, 20);
+    const toFetch = Array.from(new Set([...urgentMissing, ...extraMissing]));
+    const settled = await Promise.allSettled(toFetch.map((sym) => fetchLiveQuote(sym)));
+    for (const r of settled) {
+      if (r.status === 'fulfilled' && r.value && r.value.price > 0) {
+        quotes[r.value.symbol] = r.value;
+      }
+    }
+  }
+
+  // Also include any already-cached live quotes we resolved in earlier requests
+  for (const sym of POPULAR_QUOTE_SYMBOLS) {
+    if (!quotes[sym]) {
+      const cq = getCache<LiveQuote>(`quote:${sym.toUpperCase()}`);
+      if (cq && cq.price > 0) quotes[sym] = cq;
+    }
+  }
+
+  const payload = { quotes, updatedAt: Date.now() };
+  setCache(key, payload, 10000);
+  res.json(payload);
 });
 
 // Global symbol search proxy
