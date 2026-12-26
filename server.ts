@@ -611,45 +611,47 @@ async function fetchLiveQuote(symbol: string): Promise<LiveQuote | null> {
   const cryptoBase = isCryptoPair(symbol);
   if (cryptoBase) {
     // Prefer Coinbase exact USD spot first (skipping mismatched tickers like TON)
-    if (!COINBASE_SKIP.has(cryptoBase)) try {
-      const cb = await fetchJsonWithTimeout(
-        `https://api.exchange.coinbase.com/products/${encodeURIComponent(cryptoBase)}-USD/ticker`,
-        4000,
-      );
-      const price = Number(cb?.price);
-      if (Number.isFinite(price) && price > 0) {
-        let open = price;
-        let changePct = 0;
-        let spark = [price];
-        try {
-          const stats = await fetchJsonWithTimeout(
-            `https://api.exchange.coinbase.com/products/${encodeURIComponent(cryptoBase)}-USD/stats`,
-            3500,
-          );
-          const sOpen = Number(stats?.open);
-          if (Number.isFinite(sOpen) && sOpen > 0) {
-            open = sOpen;
-            changePct = ((price - open) / open) * 100;
-            spark = [open, price];
+    if (!COINBASE_SKIP.has(cryptoBase)) {
+      try {
+        const cb = await fetchJsonWithTimeout(
+          `https://api.exchange.coinbase.com/products/${encodeURIComponent(cryptoBase)}-USD/ticker`,
+          4000,
+        );
+        const price = Number(cb?.price);
+        if (Number.isFinite(price) && price > 0) {
+          let open = price;
+          let changePct = 0;
+          let spark = [price];
+          try {
+            const stats = await fetchJsonWithTimeout(
+              `https://api.exchange.coinbase.com/products/${encodeURIComponent(cryptoBase)}-USD/stats`,
+              3500,
+            );
+            const sOpen = Number(stats?.open);
+            if (Number.isFinite(sOpen) && sOpen > 0) {
+              open = sOpen;
+              changePct = ((price - open) / open) * 100;
+              spark = [open, price];
+            }
+          } catch {
+            // ignore stats failure
           }
-        } catch {
-          // ignore stats failure
+          const quote: LiveQuote = {
+            symbol,
+            price,
+            open,
+            high: Math.max(price, open),
+            low: Math.min(price, open),
+            volume: Number(cb?.volume) || 0,
+            changePct,
+            spark,
+          };
+          setCache(key, quote, 10 * 1000);
+          return quote;
         }
-        const quote: LiveQuote = {
-          symbol,
-          price,
-          open,
-          high: Math.max(price, open),
-          low: Math.min(price, open),
-          volume: Number(cb?.volume) || 0,
-          changePct,
-          spark,
-        };
-        setCache(key, quote, 10 * 1000);
-        return quote;
+      } catch {
+        // fall through to Binance
       }
-    } catch {
-      // fall through to Binance
     }
 
     // Binance fallback for crypto pairs not listed on Coinbase (e.g. BNB/USD, TON/USD)
@@ -921,7 +923,6 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
   const targetSymbols = Array.from(new Set([...requestedList, ...POPULAR_QUOTE_SYMBOLS]));
   const missing = targetSymbols.filter((sym) => !quotes[sym] || !(Number(quotes[sym].price) > 0));
   if (missing.length > 0) {
-    // Fetch missing explicitly requested symbols immediately; cap total parallel fills per request for speed
     const urgentMissing = requestedList.filter((sym) => !quotes[sym] || !(Number(quotes[sym].price) > 0));
     const extraMissing = missing.filter((sym) => !urgentMissing.includes(sym)).slice(0, 20);
     const toFetch = Array.from(new Set([...urgentMissing, ...extraMissing]));
@@ -933,7 +934,6 @@ app.get('/api/market/quotes', async (req: Request, res: Response) => {
     }
   }
 
-  // Also include any already-cached live quotes we resolved in earlier requests
   for (const sym of POPULAR_QUOTE_SYMBOLS) {
     if (!quotes[sym]) {
       const cq = getCache<LiveQuote>(`quote:${sym.toUpperCase()}`);
